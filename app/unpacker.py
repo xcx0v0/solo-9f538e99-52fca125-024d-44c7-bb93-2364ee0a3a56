@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -138,7 +139,11 @@ def extract_layout(upload_path, dest):
 
 
 def _verify_blob(path, descriptor, what):
-    """Check presence, size and sha256 of one blob. Returns its hex digest."""
+    """Check presence, size and sha256 of one blob. Returns its hex digest.
+
+    The blob is streamed through a bounded in-memory buffer: bytes are
+    hashed as they arrive and never assembled as one in-memory copy.
+    """
     if not isinstance(descriptor, dict):
         raise UnpackError(f"{what}: invalid descriptor")
     expected = _parse_digest(descriptor.get("digest"), what)
@@ -147,13 +152,18 @@ def _verify_blob(path, descriptor, what):
     size = descriptor.get("size")
     if not isinstance(size, int) or isinstance(size, bool):
         raise UnpackError(f"{what}: descriptor missing size")
-    actual_size = os.path.getsize(path)
-    if actual_size != size:
+    h = hashlib.sha256()
+    seen = 0
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(CHUNK), b""):
+            seen += len(blk)
+            h.update(blk)
+    if seen != size:
         raise UnpackError(
             f"{what}: size mismatch for sha256:{expected} "
-            f"(expected {size}, got {actual_size})"
+            f"(expected {size}, got {seen})"
         )
-    actual = _sha256_file(path)
+    actual = h.hexdigest()
     if actual != expected:
         raise UnpackError(f"{what}: sha256 mismatch for blob sha256:{expected}")
     return actual
@@ -162,30 +172,44 @@ def _verify_blob(path, descriptor, what):
 def _prepare_layer(blob_path, media_type, expected_diff_id, workdir, index):
     """Verify one layer blob, decompress if needed, verify its diff_id.
 
-    Returns the path of the plain (uncompressed) layer tar.
+    The plain layer tar is returned as a seekable in-memory buffer
+    (:class:`io.BytesIO`); gzip data is decompressed through memory in
+    bounded blocks.  Uncompressed layers are returned as their path, with the
+    digest already checked against the blob descriptor.
+
+    Returns ``(source, is_fileobj)`` where source is a path or a file object.
     """
     if media_type in TAR_MEDIA_TYPES:
         digest = _sha256_file(blob_path)
-        tar_path = blob_path
+        source = blob_path
     elif media_type in GZIP_MEDIA_TYPES:
-        tar_path = os.path.join(workdir, f"layer-{index}.tar")
+        buf = io.BytesIO()
         h = hashlib.sha256()
         try:
-            with gzip.open(blob_path, "rb") as src, open(tar_path, "wb") as dst:
-                for blk in iter(lambda: src.read(CHUNK), b""):
+            with open(blob_path, "rb") as src, gzip.GzipFile(
+                fileobj=src, mode="rb"
+            ) as gz:
+                for blk in iter(lambda: gz.read(CHUNK), b""):
                     h.update(blk)
-                    dst.write(blk)
+                    buf.write(blk)
         except (OSError, EOFError) as e:
+            buf.close()
             raise UnpackError(f"layer {index}: gzip decompression failed: {e}")
         digest = h.hexdigest()
+        source = buf
     else:
         raise UnpackError(f"layer {index}: unsupported mediaType {media_type!r}")
     if digest != expected_diff_id:
+        if hasattr(source, "close"):
+            source.close()
         raise UnpackError(
             f"layer {index}: diff_id mismatch "
             f"(config says sha256:{expected_diff_id}, got sha256:{digest})"
         )
-    return tar_path
+    if hasattr(source, "seek"):
+        source.seek(0)
+        return source, True
+    return source, False
 
 
 def load_and_verify(layout_dir, workdir):
@@ -229,17 +253,47 @@ def load_and_verify(layout_dir, workdir):
             f"{len(diff_ids)} diff_ids"
         )
 
-    tar_paths = []
-    for i, ldesc in enumerate(layers):
-        if not isinstance(ldesc, dict):
-            raise UnpackError(f"layer {i}: invalid descriptor")
-        lhex = _parse_digest(ldesc.get("digest"))
-        lpath = os.path.join(layout_dir, "blobs", "sha256", lhex)
-        _verify_blob(lpath, ldesc, f"layer {i}")
-        tar_paths.append(
-            _prepare_layer(lpath, ldesc.get("mediaType"), diff_ids[i], workdir, i)
-        )
-    return tar_paths
+    sources = []
+    try:
+        for i, ldesc in enumerate(layers):
+            if not isinstance(ldesc, dict):
+                raise UnpackError(f"layer {i}: invalid descriptor")
+            lhex = _parse_digest(ldesc.get("digest"))
+            lpath = os.path.join(layout_dir, "blobs", "sha256", lhex)
+            _verify_blob(lpath, ldesc, f"layer {i}")
+            sources.append(
+                _prepare_layer(lpath, ldesc.get("mediaType"), diff_ids[i], workdir, i)
+            )
+    except BaseException:
+        for source, is_buf in sources:
+            if is_buf:
+                source.close()
+        raise
+    return sources
+
+
+def _close_sources(sources):
+    for item in sources:
+        source, is_buf = item
+        if is_buf:
+            try:
+                source.close()
+            except OSError:
+                pass
+
+
+def verify_image(upload_path, workdir):
+    """Run the full image verification without producing a rootfs.
+
+    Extracts the layout, checks the manifest/config/layer blobs (presence,
+    size, SHA-256) and every layer's ``diff_id``.  Raises
+    :class:`UnpackError` on any failure; nothing is returned.
+    """
+    layout_dir = os.path.join(workdir, "layout")
+    os.makedirs(layout_dir)
+    extract_layout(upload_path, layout_dir)
+    sources = load_and_verify(layout_dir, workdir)
+    _close_sources(sources)
 
 
 # ---------------------------------------------------------------------------
@@ -418,9 +472,21 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
 # ---------------------------------------------------------------------------
 
 
-def apply_layer(tar_path, rootfs, dir_meta):
+def apply_layer(tar_source, rootfs, dir_meta):
+    """Apply one layer.
+
+    ``tar_source`` is either a plain-tar path or ``(source, is_buf)`` as
+    returned by :func:`load_and_verify`.
+    """
+    if isinstance(tar_source, str):
+        source, is_buf = tar_source, False
+    else:
+        source, is_buf = tar_source
     try:
-        tf = tarfile.open(tar_path, "r:")
+        if is_buf:
+            tf = tarfile.open(fileobj=source, mode="r:")
+        else:
+            tf = tarfile.open(source, mode="r:")
     except (tarfile.TarError, OSError) as e:
         raise UnpackError(f"corrupt layer tar: {e}")
     with tf:
@@ -547,11 +613,46 @@ def _tar_add(tf, rootfs, rel, inode_map):
 
 
 def build_rootfs_tar(rootfs, out_path):
+    """Write the rootfs as a tar.
+
+    Returns ``(path, length, sha256 hex)``; the digest is computed from the
+    bytes actually written, so the caller never re-reads the archive.
+    """
     tmp = out_path + ".tmp"
-    with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tf:
+    h = hashlib.sha256()
+    length = 0
+
+    class _HashingWriter:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, data):
+            nonlocal length
+            h.update(data)
+            self._fh.write(data)
+            length += len(data)
+            return len(data)
+
+        def tell(self):
+            return length
+
+    with open(tmp, "wb") as raw, tarfile.open(
+        fileobj=_HashingWriter(raw), mode="w", format=tarfile.PAX_FORMAT
+    ) as tf:
         for child in sorted(os.listdir(rootfs)):
             _tar_add(tf, rootfs, child, {})
     os.replace(tmp, out_path)
+    return out_path, length, h.hexdigest()
+
+
+def _hash_archive(path):
+    h = hashlib.sha256()
+    length = 0
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(CHUNK), b""):
+            length += len(blk)
+            h.update(blk)
+    return length, h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -559,23 +660,48 @@ def build_rootfs_tar(rootfs, out_path):
 # ---------------------------------------------------------------------------
 
 
-def unpack_image(upload_path, workdir):
-    """Unpack the uploaded layout tar; return the path of the rootfs.tar.
+class Archive:
+    """A finished package plus its length and SHA-256 (in memory only)."""
 
-    Raises UnpackError on any problem; nothing is returned in that case.
+    __slots__ = ("path", "length", "sha256")
+
+    def __init__(self, path, length, sha256_hex):
+        self.path = path
+        self.length = length
+        self.sha256 = sha256_hex
+
+
+def pack_image(upload_path, workdir):
+    """Finish the uploaded layout tar as the package to be split.
+
+    The caller has already run :func:`verify_image`; this only measures the
+    package in blocks (no whole-file read).
+    """
+    length, sha = _hash_archive(upload_path)
+    return Archive(upload_path, length, sha)
+
+
+def unpack_image(upload_path, workdir):
+    """Unpack the uploaded layout tar; return an :class:`Archive`.
+
+    Verifies the whole layout once, applies the layers and writes the
+    reconstructed rootfs tar.  Raises UnpackError on any problem; nothing is
+    returned in that case.
     """
     layout_dir = os.path.join(workdir, "layout")
     os.makedirs(layout_dir)
     extract_layout(upload_path, layout_dir)
     layer_tars = load_and_verify(layout_dir, workdir)
-
-    rootfs = os.path.join(workdir, "rootfs")
-    os.makedirs(rootfs)
-    dir_meta = {}
-    for tar_path in layer_tars:
-        apply_layer(tar_path, rootfs, dir_meta)
-    _apply_deferred_dir_meta(dir_meta)
-
-    out_path = os.path.join(workdir, "rootfs.tar")
-    build_rootfs_tar(rootfs, out_path)
-    return out_path
+    try:
+        rootfs = os.path.join(workdir, "rootfs")
+        os.makedirs(rootfs)
+        dir_meta = {}
+        for tar_source in layer_tars:
+            apply_layer(tar_source, rootfs, dir_meta)
+        _apply_deferred_dir_meta(dir_meta)
+        out_path, length, sha = build_rootfs_tar(
+            rootfs, os.path.join(workdir, "rootfs.tar")
+        )
+    finally:
+        _close_sources(layer_tars)
+    return Archive(out_path, length, sha)
